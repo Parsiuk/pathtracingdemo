@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#include "shapes.glsl"
+
+hitAttributeEXT vec3 hitNormal;
+
+void main() {
+    float tn, tf;
+    vec3 nn, nf;
+    if (!intersectShape(prims[gl_PrimitiveID], gl_WorldRayOriginEXT, gl_WorldRayDirectionEXT, tn, tf, nn, nf)) return;
+
+    // Use the exit only when the ray starts inside the shape.
+    bool outside = tn >= gl_RayTminEXT;
+    float t = outside ? tn : tf;
+    // Reject before writing hitNormal: on RADV a write followed by a rejected
+    // report can replace the normal of the closer hit already accepted.
+    if (t < gl_RayTminEXT || t >= gl_RayTmaxEXT) return;
+    hitNormal = outside ? nn : nf;
+    reportIntersectionEXT(t, 0);
+}

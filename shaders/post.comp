@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+// Lens and film effects, then the tonemap.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float BLOOM = 0.10;      // share of the light that is scattered
+const float SHARPEN = 0.35;
+const float ABERRATION = 1.5;  // red/blue shift in the corners, in pixels at 1080p
+const float VIGNETTE = 0.45;   // darkening in the corners
+const float GRAIN = 0.03;
+
+ivec2 size;
+
+bool on(uint effect) { return (fr.post & effect) != 0u; }
+
+vec3 load(ivec2 p) { return imageLoad(hdrImage, clamp(p, ivec2(0), size - 1)).rgb; }
+
+vec3 loadBilinear(vec2 pos) {
+    vec2 p = pos - 0.5;
+    ivec2 b = ivec2(floor(p));
+    vec2 f = p - vec2(b);
+    return mix(mix(load(b), load(b + ivec2(1, 0)), f.x), mix(load(b + ivec2(0, 1)), load(b + ivec2(1, 1)), f.x), f.y);
+}
+
+vec3 loadBloom(ivec2 px) {
+    ivec2 last = imageSize(bloomImage[0]) - 1;
+    ivec2 near = min(px / 2, last), far = clamp(near + (px & 1) * 2 - 1, ivec2(0), last);
+    return 0.5625 * imageLoad(bloomImage[0], near).rgb + 0.0625 * imageLoad(bloomImage[0], far).rgb
+         + 0.1875 * (imageLoad(bloomImage[0], ivec2(near.x, far.y)).rgb + imageLoad(bloomImage[0], ivec2(far.x, near.y)).rgb);
+}
+
+float hash(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return float(v.z >> 8u) / 16777216.0;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    size = imageSize(hdrImage);
+    if (any(greaterThanEqual(px, size))) return;
+    vec2 center = vec2(px) + 0.5;
+    vec2 lens = center / vec2(size) * 2.0 - 1.0; // -1..1 from edge to edge
+
+    vec3 c = load(px), detail = vec3(0);
+    if (on(POST_SHARPEN)) {
+        // Work in the compressed range, and stay within the neighbours to avoid halos.
+        vec3 m = compress(c);
+        vec3 a = compress(load(px + ivec2(1, 0))), b = compress(load(px - ivec2(1, 0)));
+        vec3 d = compress(load(px + ivec2(0, 1))), e = compress(load(px - ivec2(0, 1)));
+        vec3 s = m + SHARPEN * (4.0 * m - a - b - d - e) * 0.5;
+        s = clamp(s, min(m, min(min(a, b), min(d, e))), max(m, max(max(a, b), max(d, e))));
+        detail = expand(s) - expand(m);
+    }
+    if (on(POST_ABERRATION)) {
+        vec2 shift = lens * dot(lens, lens) * 0.5 * ABERRATION * float(size.y) / 1080.0;
+        c.r = loadBilinear(center + shift).r;
+        c.b = loadBilinear(center - shift).b;
+    }
+    c = max(c + detail, vec3(0));
+    if (on(POST_BLOOM)) c = mix(c, loadBloom(px), BLOOM);
+    if (on(POST_VIGNETTE)) c *= 1.0 - VIGNETTE * smoothstep(0.4, 1.45, length(lens));
+
+    c = tonemap(c);
+    if (on(POST_GRAIN)) { // strongest in the midtones, like film
+        float l = luminance(c);
+        float noise = hash(uvec3(px, fr.seed)) + hash(uvec3(px, fr.seed + 0x9e3779b9u)) - 1.0;
+        c += noise * GRAIN * (0.3 + 2.8 * l * (1.0 - l));
+    }
+    imageStore(outImage, px, vec4(c, 1));
+}

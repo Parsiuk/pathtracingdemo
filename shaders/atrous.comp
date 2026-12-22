@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+// Denoiser pass 2, run several times with a doubling step: an edge-aware blur
+// that is strong where the variance is high and stops at shape, normal and
+// brightness edges (a-trous wavelet filter, as in SVGF).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push { int iteration, layer; } pc;
+
+const float KERNEL[3] = float[](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+
+vec4 load(ivec2 p) { return (pc.iteration & 1) == 0 ? imageLoad(filterA, ivec3(p, pc.layer)) : imageLoad(filterB, ivec3(p, pc.layer)); }
+
+void store(ivec2 p, vec4 v) {
+    if ((pc.iteration & 1) == 0) imageStore(filterB, ivec3(p, pc.layer), v);
+    else imageStore(filterA, ivec3(p, pc.layer), v);
+}
+
+void main() {
+    ivec2 px = filterPixel(pc.layer, gl_WorkGroupID, gl_LocalInvocationID, gl_GlobalInvocationID);
+    ivec2 size = imageSize(filterA).xy;
+    if (px.x < 0 || any(greaterThanEqual(px, size))) return;
+
+    int kind = int(imageLoad(albedoImage, ivec3(px, pc.layer)).a);
+    if (kind == KIND_NONE) return;
+    vec4 center = load(px);
+    if (kind == KIND_DIRECT || (kind == KIND_SPECULAR && pc.iteration >= 2)) {
+        store(px, center);
+        return;
+    }
+    uvec2 g = imageLoad(gbufImage, ivec3(px, pc.layer)).xy;
+    vec3 n = decodeNormal(g.x);
+
+    float var = 0.0, varW = 0.0; // the variance estimate is itself noisy, so smooth it
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            ivec2 q = px + ivec2(x, y);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+            if (imageLoad(gbufImage, ivec3(q, pc.layer)).y != g.y) continue;
+            float w = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+            var += w * load(q).a;
+            varW += w;
+        }
+    float invSigma = 1.0 / (4.0 * sqrt(var / varW) + 1e-3);
+    float l = luminance(center.rgb);
+
+    float w0 = KERNEL[0] * KERNEL[0];
+    vec3 sum = center.rgb * w0;
+    float sumVar = center.a * w0 * w0, sumW = w0;
+    int stepSize = 1 << pc.iteration;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            ivec2 q = px + ivec2(x, y) * stepSize;
+            if ((x == 0 && y == 0) || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+            uvec2 gq = imageLoad(gbufImage, ivec3(q, pc.layer)).xy;
+            if (gq.y != g.y) continue;
+            vec4 c = load(q);
+            float w = KERNEL[abs(x)] * KERNEL[abs(y)]
+                    * pow(max(0.0, dot(n, decodeNormal(gq.x))), 64.0)
+                    * exp(-abs(luminance(c.rgb) - l) * invSigma);
+            sum += c.rgb * w;
+            sumVar += c.a * w * w;
+            sumW += w;
+        }
+    store(px, vec4(sum / sumW, sumVar / (sumW * sumW)));
+}

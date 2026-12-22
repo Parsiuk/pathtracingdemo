@@ -1,0 +1,116 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+// Denoiser pass 1: find where each surface point was in the previous frame and
+// blend this frame's light into the history kept there.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push { int iteration, layer; } pc;
+
+ivec2 size;
+
+bool sameSurface(uvec2 a, vec3 normalA, uvec2 b) {
+    // Shapes are convex, so matching shape and normal means a matching surface.
+    return a.y == b.y && dot(normalA, decodeNormal(b.x)) > 0.9;
+}
+
+bool inside(ivec2 p) { return all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, size)); }
+
+void main() {
+    ivec2 px = filterPixel(pc.layer, gl_WorkGroupID, gl_LocalInvocationID, gl_GlobalInvocationID);
+    size = imageSize(noisyImage).xy;
+    if (!inside(px)) return;
+
+    vec4 noisy = imageLoad(noisyImage, ivec3(px, pc.layer));
+    uvec2 g = imageLoad(gbufImage, ivec3(px, pc.layer)).xy;
+    int kind = int(imageLoad(albedoImage, ivec3(px, pc.layer)).a);
+    if (kind == KIND_NONE) return;
+    if (kind == KIND_DIRECT) {
+        imageStore(histImage, ivec3(px, pc.layer), vec4(noisy.rgb, 0));
+        imageStore(momentImage, ivec3(px, pc.layer), vec4(0));
+        imageStore(filterA, ivec3(px, pc.layer), vec4(noisy.rgb, 0));
+        return;
+    }
+    vec3 n = decodeNormal(g.x);
+
+    vec3 hist = vec3(0);
+    vec2 histMoments = vec2(0);
+    float count = 0.0;
+    // With antialiasing on, an edge pixel can show a different surface each frame even in a still view.
+    if (fr.historyValid != 0u && fr.sameView != 0u && sameSurface(g, n, imageLoad(prevGbufImage, ivec3(px, pc.layer)).xy)) {
+        vec4 h = imageLoad(prevHistImage, ivec3(px, pc.layer));
+        hist = h.rgb;
+        count = h.a;
+        histMoments = imageLoad(prevMomentImage, ivec3(px, pc.layer)).xy;
+    } else if (fr.historyValid != 0u) {
+        vec2 p = imageLoad(motionImage, ivec3(px, pc.layer)).xy - 0.5 - fr.prevJitter;
+        ivec2 base = ivec2(floor(p));
+        vec2 f = p - vec2(base);
+        float total = 0.0;
+        for (int i = 0; i < 4; i++) { // bilinear, skipping texels of other surfaces
+            ivec2 o = ivec2(i & 1, i >> 1), q = base + o;
+            if (!inside(q) || !sameSurface(g, n, imageLoad(prevGbufImage, ivec3(q, pc.layer)).xy)) continue;
+            vec2 w2 = mix(1.0 - f, f, vec2(o));
+            float w = w2.x * w2.y;
+            vec4 h = imageLoad(prevHistImage, ivec3(q, pc.layer));
+            hist += w * h.rgb;
+            count += w * h.a;
+            histMoments += w * imageLoad(prevMomentImage, ivec3(q, pc.layer)).xy;
+            total += w;
+        }
+        if (total > 0.01) {
+            hist /= total;
+            count /= total;
+            histMoments /= total;
+        } else {
+            hist = vec3(0);
+            count = 0.0;
+            histMoments = vec2(0);
+        }
+    }
+
+    // Statistics of nearby pixels on the same surface.
+    vec3 m1 = vec3(0), m2 = vec3(0);
+    float l1 = 0.0, l2 = 0.0, nb = 0.0;
+    bool moving = fr.sameView == 0u;
+    bool clampHistory = moving && kind != KIND_MATTE && count > 0.0;
+    if (clampHistory || count < 4.0) {
+        for (int y = -3; y <= 3; y++)
+            for (int x = -3; x <= 3; x++) {
+                ivec2 q = px + ivec2(x, y);
+                if (!inside(q) || !sameSurface(g, n, imageLoad(gbufImage, ivec3(q, pc.layer)).xy)) continue;
+                vec4 c = imageLoad(noisyImage, ivec3(q, pc.layer));
+                if (c.a == 0.0) continue;
+                float l = luminance(c.rgb);
+                m1 += c.rgb;
+                m2 += c.rgb * c.rgb;
+                l1 += l;
+                l2 += l * l;
+                nb += 1.0;
+            }
+        nb = max(nb, 1.0);
+        m1 /= nb; m2 /= nb; l1 /= nb; l2 /= nb;
+    }
+    // Reflections do not move with the surface: pull stale history towards what is visible now.
+    if (clampHistory) {
+        vec3 sd = sqrt(max(vec3(0), m2 - m1 * m1));
+        hist = clamp(hist, m1 - sd, m1 + sd);
+    }
+
+    float limit = !moving ? 512.0 : kind == KIND_MATTE ? 48.0 : kind == KIND_ROUGH ? 16.0 : 6.0;
+    vec3 light = hist;
+    vec2 moments = histMoments;
+    if (noisy.a > 0.0) {
+        count = min(count + 1.0, limit);
+        float l = luminance(noisy.rgb);
+        light = mix(hist, noisy.rgb, 1.0 / count);
+        moments = mix(histMoments, vec2(l, l * l), 1.0 / count);
+    }
+    float var = count >= 4.0 ? moments.y - moments.x * moments.x : l2 - l1 * l1;
+    var = max(var, 0.0) / max(count, 1.0); // variance of the mean, not of one frame
+
+    imageStore(histImage, ivec3(px, pc.layer), vec4(light, count));
+    imageStore(momentImage, ivec3(px, pc.layer), vec4(moments, 0, 0));
+    imageStore(filterA, ivec3(px, pc.layer), vec4(light, var));
+}

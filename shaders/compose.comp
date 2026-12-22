@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+// Picks the denoised or the plain accumulated image. Also tonemaps it, unless there
+// is postprocessing to do first.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, imageSize(accumImage)))) return;
+
+    vec3 c = imageLoad(accumImage, px).rgb;
+    if (fr.denoise != 0u) {
+        // Fade the filter out as the unfiltered average converges. The end
+        // point must match DENOISE_SAMPLES in src/main.c.
+        vec3 denoised = denoisedColor(px);
+        if (fr.taa != 0u) denoised = expand(imageLoad(taaImage, px).rgb) / fr.camPos.w;
+        c = mix(denoised, c, smoothstep(64.0, 512.0, float(fr.accumulated + fr.spp)));
+    }
+    c *= fr.camPos.w;
+    if (fr.post != 0u) imageStore(hdrImage, px, vec4(c, 1)); // post.comp finishes the picture
+    else imageStore(outImage, px, vec4(tonemap(c), 1));
+}

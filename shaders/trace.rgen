@@ -1,0 +1,573 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "frame.glsl"
+#include "shapes.glsl"
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(location = 0) rayPayloadEXT Hit hit;
+layout(location = 1) rayPayloadEXT float visible;
+
+const float PI = 3.14159265359;
+const int MAX_BOUNCES = 8;
+const float IOR = 1.5;
+const float EPS = 1e-3;
+const float INDIRECT_CLAMP = 12.0; // small bias, removes fireflies from caustics
+
+uint rngState;
+
+uint pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+float rnd() {
+    rngState = pcg(rngState);
+    return float(rngState >> 8u) * (1.0 / 16777216.0);
+}
+
+mat3 basis(vec3 n) {
+    vec3 a = abs(n.x) > 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0);
+    vec3 t = normalize(cross(a, n));
+    return mat3(t, cross(n, t), n);
+}
+
+float maxComp(vec3 v) { return max(v.x, max(v.y, v.z)); }
+
+// Direct light from one randomly chosen spherical light, sampled over the cone it subtends.
+vec3 sampleLight(vec3 pos, vec3 n) {
+    uint i = min(uint(rnd() * float(fr.lightCount)), fr.lightCount - 1u);
+    Prim light = prims[i];
+    float r = light.size.x;
+    vec3 toC = light.center.xyz - pos;
+    float d2 = dot(toC, toC);
+    if (d2 <= r * r) return vec3(0);
+
+    float sin2Max = r * r / d2;
+    float oneMinusCosMax = sin2Max / (1.0 + sqrt(1.0 - sin2Max));
+    float cosT = 1.0 - rnd() * oneMinusCosMax;
+    float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    float phi = 2.0 * PI * rnd();
+    vec3 dir = basis(toC / sqrt(d2)) * vec3(cos(phi) * sinT, sin(phi) * sinT, cosT);
+    float cosN = dot(n, dir);
+    if (cosN <= 0.0) return vec3(0);
+
+    float b = dot(toC, dir);
+    float dist = b - sqrt(max(0.0, r * r - max(0.0, d2 - b * b)));
+    visible = 0.0;
+    traceRayEXT(scene,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+        0xff, 0, 0, 1, pos, 0.0, dir, max(0.0, dist - EPS), 1);
+
+    // Lambert BRDF (albedo / PI) * solid angle * number of lights; albedo is applied by the caller.
+    return light.emission.rgb * visible * cosN * 2.0 * oneMinusCosMax * float(fr.lightCount);
+}
+
+// GGX visible-normal sampling (Heitz 2018). v is in tangent space.
+vec3 sampleVndf(vec3 v, float a) {
+    vec3 vh = normalize(vec3(a * v.xy, v.z));
+    float len2 = dot(vh.xy, vh.xy);
+    vec3 t1 = len2 > 0.0 ? vec3(-vh.y, vh.x, 0) / sqrt(len2) : vec3(1, 0, 0);
+    vec3 t2 = cross(vh, t1);
+    float r = sqrt(rnd()), phi = 2.0 * PI * rnd();
+    float p1 = r * cos(phi), p2 = r * sin(phi);
+    float s = 0.5 * (1.0 + vh.z);
+    p2 = mix(sqrt(max(0.0, 1.0 - p1 * p1)), p2, s);
+    vec3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+    return normalize(vec3(a * nh.xy, max(1e-6, nh.z)));
+}
+
+float smithG1(float cosT, float a) {
+    float c2 = cosT * cosT;
+    return 2.0 * cosT / (cosT + sqrt(a * a + (1.0 - a * a) * c2));
+}
+
+float fresnelDielectric(float cosI, float cosT, float eta) { // eta = n_i / n_t
+    float rs = (eta * cosI - cosT) / (eta * cosI + cosT);
+    float rp = (cosI - eta * cosT) / (cosI + eta * cosT);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
+vec3 surfaceColor(Prim p, vec3 pos) {
+    vec3 c = p.color.rgb;
+    if (int(p.color.w) == MAT_CHECKER) {
+        ivec2 cell = ivec2(floor(pos.xz));
+        if (((cell.x + cell.y) & 1) != 0) c *= 0.18;
+    }
+    return c;
+}
+
+// What the denoiser needs to know about the surface a camera ray hits.
+int surfaceKind(int prim) {
+    if (prim < 0) return KIND_DIRECT;
+    int mat = int(prims[prim].color.w);
+    if (mat == MAT_LIGHT) return KIND_DIRECT;
+    if (mat == MAT_GLASS) return KIND_SPECULAR;
+    if (mat == MAT_METAL) return prims[prim].emission.w > 0.05 ? KIND_ROUGH : KIND_SPECULAR;
+    return KIND_MATTE;
+}
+
+// Colour divided out of the radiance before filtering and multiplied back afterwards.
+vec3 filterAlbedo(int prim, vec3 pos) {
+    int kind = surfaceKind(prim);
+    return kind == KIND_MATTE || kind == KIND_ROUGH ? max(surfaceColor(prims[prim], pos), vec3(0.01)) : vec3(1);
+}
+
+bool isMirror(int prim) {
+    if (prim < 0 || int(prims[prim].color.w) != MAT_METAL) return false;
+    float r = prims[prim].emission.w;
+    return r * r < 1e-4;
+}
+
+// Identifies a surface, or what is seen of it by way of a mirror or glass prim.
+// route tells apart the ways through the glass. There is room for 62 prims.
+int surfaceId(int prim, int via, int route) { return prim + 1 + 64 * (via + 1) + 4096 * route; }
+
+// Number of the smooth part of the shape's surface that has normal n (below 6).
+int faceOf(Prim p, vec3 n) {
+    int shape = int(p.center.w);
+    if (shape == SHAPE_SPHERE) return 0;
+    if (abs(n.y) > 0.5) return n.y > 0.0 ? 1 : 2;
+    if (shape == SHAPE_CYLINDER) return 0;
+    n = rotateY(n, -sin(p.size.w), cos(p.size.w));
+    return abs(n.x) > 0.5 ? (n.x > 0.0 ? 0 : 3) : (n.z > 0.0 ? 4 : 5);
+}
+
+vec3 mirrorFresnel(Prim p, vec3 rd, vec3 n) {
+    return p.color.rgb + (1.0 - p.color.rgb) * pow(1.0 - max(0.0, dot(-rd, n)), 5.0);
+}
+
+// 2D reflection in a circle of radius r around the origin. e and x lie at distances
+// de and dx, separated by angle theta. Returns the angle, measured from e towards x,
+// of the point where x is reflected towards e.
+float reflectOnCircle(float de, float dx, float theta, float r) {
+    float lo = 0.0, hi = theta;
+    for (int i = 0; i < 22; i++) {
+        float m = 0.5 * (lo + hi);
+        // Difference between the angles of incidence and reflection, up to a positive factor.
+        float f = de * dx * sin(2.0 * m - theta) - r * (de * sin(m) - dx * sin(theta - m));
+        if (f < 0.0) lo = m; else hi = m;
+    }
+    return 0.5 * (lo + hi);
+}
+
+// Direction from the circle or sphere centre to the point that reflects x towards e.
+vec3 reflectOnSphere(vec3 e, vec3 x, float r) {
+    float de = length(e);
+    vec3 u = e / de;
+    vec3 w = x - u * dot(x, u);
+    float lw = length(w);
+    if (lw < 1e-6) return u;
+    float a = reflectOnCircle(de, length(x), atan(lw, dot(x, u)), r);
+    return u * cos(a) + w / lw * sin(a);
+}
+
+// Where on the mirror an eye at `eye` sees the point `x`. pos and n are the current
+// point and normal, and select the flat face of a box or cylinder.
+vec3 reflectionPoint(Prim m, vec3 pos, vec3 n, vec3 eye, vec3 x) {
+    vec3 c = m.center.xyz;
+    int shape = int(m.center.w);
+    if (shape == SHAPE_SPHERE) return c + m.size.x * reflectOnSphere(eye - c, x - c, m.size.x);
+    if (shape == SHAPE_CYLINDER && abs(n.y) < 0.5) {
+        const vec3 flatten = vec3(1, 0, 1); // the height follows from the horizontal distances
+        vec3 q = c + m.size.x * reflectOnSphere((eye - c) * flatten, (x - c) * flatten, m.size.x);
+        float de = distance(eye.xz, q.xz), dx = distance(x.xz, q.xz);
+        return vec3(q.x, mix(eye.y, x.y, de / (de + dx)), q.z);
+    }
+    float de = dot(eye - pos, n), dx = dot(x - pos, n);
+    return mix(eye - n * de, x - n * dx, de / (de + dx));
+}
+
+// Pixel position of a world point in the previous frame, or far outside the image.
+vec2 previousPixel(vec3 pos, vec2 size) {
+    vec3 v = pos - fr.prevPos.xyz;
+    float z = dot(v, fr.prevForward.xyz);
+    if (z < 1e-3) return vec2(-100);
+    vec2 ndc = vec2(dot(v, fr.prevRight.xyz) / dot(fr.prevRight.xyz, fr.prevRight.xyz),
+                   -dot(v, fr.prevUp.xyz) / dot(fr.prevUp.xyz, fr.prevUp.xyz)) / z;
+    return clamp((ndc * 0.5 + 0.5) * size, vec2(-100), size + 100.0);
+}
+
+// Follows a ray through a glass shape with the given number of internal reflections.
+bool passThrough(Prim g, inout vec3 o, inout vec3 d, int internal) {
+    float tn, tf;
+    vec3 nn, nf;
+    if (!intersectShape(g, o, d, tn, tf, nn, nf) || tn <= 0.0) return false;
+    o += d * tn;
+    d = refract(d, nn, 1.0 / IOR);
+    for (int i = 0; i <= internal; i++) {
+        if (!intersectShape(g, o, d, tn, tf, nn, nf)) return false;
+        o += d * tf;
+        d = i < internal ? reflect(d, nf) : refract(d, -nf, IOR);
+    }
+    return dot(d, d) > 0.5; // refract() returns 0 on total reflection
+}
+
+// Where the ray through a pixel of the previous frame passes the plane (x, frame[2]),
+// relative to x.
+bool missDistance(Prim g, int internal, vec3 x, mat3 frame, vec2 pixel, vec2 size, out vec2 miss) {
+    vec2 ndc = pixel / size * 2.0 - 1.0;
+    vec3 o = fr.prevPos.xyz;
+    vec3 d = normalize(fr.prevForward.xyz + ndc.x * fr.prevRight.xyz - ndc.y * fr.prevUp.xyz);
+    miss = vec2(0);
+    if (!passThrough(g, o, d, internal)) return false;
+    float t = dot(x - o, frame[2]) / dot(d, frame[2]);
+    if (!(t > 0.0 && t < 1e6)) return false;
+    miss = ((o + d * t - x) * frame).xy;
+    return true;
+}
+
+// Pixel of the previous frame that showed point x, on a surface with normal n, through
+// the glass. Refraction has no closed form, so this uses Newton's method from a guess.
+vec2 refractedPixel(Prim g, int internal, vec3 x, vec3 n, vec2 guess, vec2 size) {
+    const vec2 NONE = vec2(-100);
+    const float H = 0.25;
+    mat3 frame = basis(n);
+    vec2 p = guess;
+    for (int i = 0; i < 8; i++) {
+        vec2 e, ex, ey;
+        if (!missDistance(g, internal, x, frame, p, size, e) ||
+            !missDistance(g, internal, x, frame, p + vec2(H, 0), size, ex) ||
+            !missDistance(g, internal, x, frame, p + vec2(0, H), size, ey)) return NONE;
+        mat2 j = mat2((ex - e) / H, (ey - e) / H);
+        if (abs(determinant(j)) < 1e-14) return NONE;
+        vec2 move = -inverse(j) * e;
+        float len = length(move);
+        p += move * min(1.0, 24.0 / len);
+        if (len < 0.05) return p;
+    }
+    return NONE;
+}
+
+const int MAX_INTERNAL = 4; // total reflections before a path through glass is not tracked
+
+// The surface that a denoiser layer shows, possibly by way of a mirror or glass.
+struct Surface {
+    int id, kind;
+    vec3 albedo;     // colour divided out for filtering, without weight
+    float weight;    // share of the light that takes this route, 0 if the layer is unused
+    vec3 pos, normal;
+    vec3 direct;     // light if it is free of noise, otherwise x < 0
+    float dist;      // from the camera to the first surface
+    int via;         // mirror or glass prim, or -1
+    vec3 viaPos, viaNormal;
+    int internal;    // reflections inside the glass
+    int tracking;    // how to find the previous position
+    bool splittable; // the first surface is glass seen from outside
+};
+#define TRACK_POS     0
+#define TRACK_VIA     1
+#define TRACK_REFLECT 2
+#define TRACK_REFRACT 3
+
+// A path that is about to be traced, or whose next hit is already known.
+struct Path {
+    vec3 ro, rd, throughput;
+    int bounce;
+    bool hasHit;
+    Hit hit;
+};
+
+Path newPath(vec3 ro, vec3 rd) { return Path(ro, rd, vec3(1), 0, false, Hit(vec3(0), 0.0, -1)); }
+
+void bounceGlass(inout vec3 ro, inout vec3 rd, vec3 pos, vec3 nf, float eta, float cosI, float cosT, bool reflected) {
+    if (reflected) {
+        rd = reflect(rd, nf);
+        ro = pos + nf * EPS;
+    } else {
+        rd = normalize(eta * rd + (eta * cosI - cosT) * nf);
+        ro = pos - nf * EPS;
+    }
+}
+
+// Fresnel reflectance at a glass surface. eta is n_i / n_t.
+float glassFresnel(vec3 rd, vec3 nf, float eta, out float cosI, out float cosT) {
+    cosI = min(1.0, dot(-rd, nf));
+    float sin2T = eta * eta * (1.0 - cosI * cosI);
+    cosT = sqrt(max(0.0, 1.0 - sin2T));
+    return sin2T >= 1.0 ? 1.0 : fresnelDielectric(cosI, cosT, eta);
+}
+
+// Follows a camera ray, without any randomness, to the surface that a layer shows.
+// path continues from there; its light has to be multiplied by surf.weight.
+void findSurface(vec3 ro, vec3 rd, int layer, out Surface surf, out Path path) {
+    surf = Surface(-1, KIND_NONE, vec3(1), 0.0, vec3(0), vec3(0), vec3(-1), 0.0, -1, vec3(0), vec3(0), 0, TRACK_POS, false);
+    path = newPath(ro, rd);
+    float weight = 1.0;
+    bool inGlass = false;
+    int entryFace = 0, route = 0;
+
+    for (int bounce = 0; bounce <= MAX_INTERNAL + 2; bounce++) {
+        traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0, path.ro, 0.0, path.rd, 1e4, 0);
+        path.bounce = bounce;
+        vec3 pos = path.ro + path.rd * hit.t, n = hit.normal;
+        bool split = false, mirror = false;
+
+        if (bounce == 0) {
+            bool outside = hit.prim >= 0 && dot(path.rd, n) < 0.0;
+            surf.dist = hit.prim < 0 ? 1e4 : hit.t;
+            split = surf.splittable = outside && int(prims[hit.prim].color.w) == MAT_GLASS;
+            mirror = outside && isMirror(hit.prim);
+            if (!split && layer != LAYER_MAIN) return; // no such layer here
+            if (split || mirror) {
+                surf.via = hit.prim;
+                surf.viaPos = pos;
+                surf.viaNormal = n;
+                surf.tracking = split && layer == LAYER_MAIN ? TRACK_REFRACT : TRACK_REFLECT;
+            }
+        }
+        // Something embedded in the glass also counts as the seen surface, but is not tracked.
+        bool embedded = inGlass && hit.prim != surf.via;
+        if (embedded && layer == LAYER_REST) return;
+
+        if (mirror) {
+            path.throughput *= mirrorFresnel(prims[hit.prim], path.rd, n);
+            path.rd = reflect(path.rd, n);
+            path.ro = pos + n * EPS;
+        } else if (split || (inGlass && !embedded)) {
+            Prim p = prims[hit.prim];
+            vec3 nf = inGlass ? -n : n;
+            float eta = inGlass ? IOR : 1.0 / IOR, cosI, cosT;
+            float F = glassFresnel(path.rd, nf, eta, cosI, cosT);
+            bool reflected = true, found = false;
+            if (inGlass) path.throughput *= pow(p.color.rgb, vec3(hit.t));
+
+            if (split) {
+                reflected = layer == LAYER_REFLECT;
+                weight = reflected ? F : 1.0 - F;
+                inGlass = !reflected;
+                entryFace = faceOf(p, n);
+            } else if (F >= 1.0 && surf.internal < MAX_INTERNAL) {
+                surf.internal++;
+            } else if (F < 1.0 && layer == LAYER_MAIN) { // leave at the first chance
+                reflected = false;
+                weight *= 1.0 - F;
+                inGlass = false;
+                route = entryFace + 6 * faceOf(p, n) + 36 * surf.internal;
+            } else { // stay inside, or give up tracking
+                if (F >= 1.0 && layer == LAYER_REST) return; // already part of LAYER_MAIN
+                if (F < 1.0) weight *= F;
+                found = true;
+            }
+            bounceGlass(path.ro, path.rd, pos, nf, eta, cosI, cosT, reflected);
+            if (found) {
+                surf.id = surfaceId(surf.via, surf.via, entryFace);
+                surf.kind = KIND_SPECULAR;
+                surf.tracking = TRACK_VIA;
+                surf.normal = surf.viaNormal;
+                surf.weight = weight;
+                path.bounce++;
+                return;
+            }
+        } else {
+            if (embedded) surf.tracking = TRACK_VIA;
+            surf.id = surfaceId(hit.prim, surf.via, route);
+            surf.kind = surfaceKind(hit.prim);
+            surf.pos = path.ro + path.rd * (hit.prim < 0 ? 1e3 : hit.t); // the sky is treated as very distant
+            surf.normal = hit.prim < 0 ? -path.rd : n;
+            surf.albedo = max(path.throughput * filterAlbedo(hit.prim, surf.pos), vec3(1e-3));
+            surf.weight = weight;
+            if (surf.kind == KIND_DIRECT) {
+                surf.direct = hit.prim < 0 ? n : prims[hit.prim].emission.rgb;
+                if (bounce > 0) surf.direct = min(surf.direct * path.throughput, vec3(INDIRECT_CLAMP)) / surf.albedo;
+            }
+            path.hasHit = true;
+            path.hit = hit;
+            return;
+        }
+    }
+}
+
+// Returns the light that arrives along a path.
+vec3 tracePath(Path path) {
+    vec3 ro = path.ro, rd = path.rd, throughput = path.throughput, radiance = vec3(0);
+    float boost = 1.0; // makes up for paths ended early; kept out of the clamp, which it would trigger
+    bool countEmission = true; // false after matte bounces: sampleLight already covered them
+
+    for (int bounce = path.bounce; bounce <= MAX_BOUNCES; bounce++) {
+        if (path.hasHit) hit = path.hit;
+        else traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0, ro, 0.0, rd, 1e4, 0);
+        path.hasHit = false;
+
+        vec3 add = vec3(0);
+        if (hit.prim < 0) {
+            add = throughput * hit.normal;
+            radiance += bounce == 0 ? add : min(add, vec3(INDIRECT_CLAMP)) * boost;
+            break;
+        }
+
+        Prim p = prims[hit.prim];
+        int mat = int(p.color.w);
+        vec3 pos = ro + rd * hit.t;
+        vec3 n = hit.normal;
+        bool inside = dot(rd, n) > 0.0;
+        vec3 nf = inside ? -n : n;
+
+        if (mat == MAT_LIGHT) {
+            if (countEmission) {
+                add = throughput * p.emission.rgb;
+                radiance += bounce == 0 ? add : min(add, vec3(INDIRECT_CLAMP)) * boost;
+            }
+            break;
+        }
+
+        if (mat == MAT_GLASS) {
+            if (inside) throughput *= pow(p.color.rgb, vec3(hit.t)); // tint per unit of distance
+            float eta = inside ? IOR : 1.0 / IOR, cosI, cosT;
+            float F = glassFresnel(rd, nf, eta, cosI, cosT);
+            bounceGlass(ro, rd, pos, nf, eta, cosI, cosT, rnd() < F);
+            countEmission = true;
+        } else if (mat == MAT_METAL) {
+            float a = p.emission.w * p.emission.w;
+            if (a < 1e-4) {
+                throughput *= mirrorFresnel(p, rd, nf);
+                rd = reflect(rd, nf);
+            } else {
+                mat3 tbn = basis(nf);
+                vec3 v = -rd * tbn;
+                v.z = max(v.z, 1e-4);
+                vec3 h = sampleVndf(v, a);
+                vec3 l = reflect(-v, h);
+                if (l.z <= 0.0) break;
+                vec3 F = p.color.rgb + (1.0 - p.color.rgb) * pow(1.0 - max(0.0, dot(v, h)), 5.0);
+                throughput *= F * smithG1(l.z, a); // uncorrelated G2 / G1(v) = G1(l)
+                rd = normalize(tbn * l);
+            }
+            ro = pos + nf * EPS;
+            countEmission = true;
+        } else {
+            throughput *= surfaceColor(p, pos);
+            ro = pos + nf * EPS;
+            if (bounce < MAX_BOUNCES) {
+                add = throughput * sampleLight(ro, nf);
+                radiance += bounce == 0 ? add : min(add, vec3(INDIRECT_CLAMP)) * boost;
+            }
+            float r = sqrt(rnd()), phi = 2.0 * PI * rnd();
+            float z = sqrt(max(0.0, 1.0 - r * r));
+            rd = normalize(basis(nf) * vec3(r * cos(phi), r * sin(phi), z));
+            countEmission = false;
+        }
+
+        // End dim paths at random. The denoiser can take the extra noise of doing so early.
+        if (bounce >= (fr.denoise != 0u ? path.bounce + 1 : 3)) {
+            float q = min(0.95, maxComp(throughput) * boost / (fr.denoise != 0u ? maxComp(path.throughput) : 1.0));
+            if (rnd() >= q) break;
+            if (fr.denoise != 0u) boost /= q;
+            else throughput /= q;
+        }
+    }
+    return radiance;
+}
+
+// Puts the pixel's tile on the list that the extra layers are filtered in.
+void addGlassTile(ivec2 px) {
+    ivec2 tile = px / TILE;
+    uint i = uint(tile.y * ((int(gl_LaunchSizeEXT.x) + TILE - 1) / TILE) + tile.x);
+    if (tiles[i].stamp == fr.tileStamp || atomicExchange(tiles[i].stamp, fr.tileStamp) == fr.tileStamp) return;
+    uint n = atomicAdd(tileCount, 1u);
+    tiles[n].pos = uint(tile.x) | uint(tile.y) << 16;
+    atomicMax(tileGroups.y, n / TILE_ROW + 1u);
+}
+
+// Writes the denoiser's inputs for one layer of a pixel.
+void storeSurface(ivec2 px, int layer, Surface s, vec2 size) {
+    vec2 motion;
+    if (s.tracking == TRACK_REFLECT)
+        motion = previousPixel(reflectionPoint(prims[s.via], s.viaPos, s.viaNormal, fr.prevPos.xyz, s.pos), size);
+    else if (s.tracking == TRACK_REFRACT)
+        motion = refractedPixel(prims[s.via], s.internal, s.pos, s.normal, previousPixel(s.viaPos, size), size);
+    else
+        motion = previousPixel(s.tracking == TRACK_VIA ? s.viaPos : s.pos, size);
+    ivec3 p = ivec3(px, layer);
+    imageStore(motionImage, p, vec4(motion, s.dist, 0));
+    imageStore(gbufImage, p, uvec4(encodeNormal(s.normal), s.id, 0, 0));
+    imageStore(albedoImage, p, vec4(s.albedo * s.weight, float(s.kind)));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_LaunchIDEXT.xy);
+    vec2 size = vec2(gl_LaunchSizeEXT.xy);
+    if (fr.spp == 0u) return;
+    rngState = pcg(uint(px.x) + pcg(uint(px.y) + pcg(fr.seed)));
+
+    // The denoiser compares surfaces between frames, so it needs one steady ray per pixel.
+    Surface center[LAYERS];
+    Path fromCenter[LAYERS];
+    int paths = 1;
+    if (fr.denoise != 0u) {
+        vec3 rd = cameraRay(vec2(px) + 0.5 + fr.jitter, size);
+        for (int l = 0; l < LAYERS; l++) {
+            center[l].kind = KIND_NONE;
+            if (l < paths) findSurface(fr.camPos.xyz, rd, l, center[l], fromCenter[l]);
+            if (l == 0 && center[0].splittable) {
+                paths = LAYERS;
+                addGlassTile(px);
+            }
+            if (center[l].kind != KIND_NONE) {
+                storeSurface(px, l, center[l], size);
+            } else {
+                imageStore(gbufImage, ivec3(px, l), uvec4(0, ~0u, 0, 0));
+                imageStore(albedoImage, ivec3(px, l), vec4(0, 0, 0, KIND_NONE));
+            }
+        }
+    }
+    // Random offsets antialias the plain average. The denoiser wants every pixel to get
+    // samples of its centre surface instead: with TAA all samples share the frame's
+    // jitter, without it only the first frame of a view is left unjittered. Samples of
+    // the centre continue from the surface found above.
+    bool randomOffset = fr.denoise == 0u || (fr.taa == 0u && fr.accumulated > 0u);
+
+    vec3 sum = vec3(0), light[LAYERS];
+    float lightSamples[LAYERS];
+    for (int l = 0; l < LAYERS; l++) {
+        light[l] = vec3(0);
+        lightSamples[l] = 0.0;
+    }
+    for (uint s = 0u; s < fr.spp; s++) {
+        vec2 offset = vec2(rnd(), rnd());
+        vec3 rd = cameraRay(vec2(px) + offset, size);
+        for (int l = 0; l < paths; l++) {
+            Path path;
+            float weight = 1.0;
+            vec3 albedo = vec3(1);
+            bool matches = fr.denoise != 0u;
+            if (!randomOffset) {
+                path = fromCenter[l];
+                weight = center[l].weight;
+                albedo = center[l].albedo;
+            } else if (fr.denoise != 0u) {
+                Surface surf;
+                findSurface(fr.camPos.xyz, rd, l, surf, path);
+                weight = surf.weight;
+                albedo = surf.albedo;
+                matches = surf.id == center[l].id && surf.kind == center[l].kind;
+                if (paths == 1 && surf.splittable) { // glass in a pixel without glass layers
+                    path = newPath(fr.camPos.xyz, rd);
+                    weight = 1.0;
+                }
+            } else {
+                path = newPath(fr.camPos.xyz, rd);
+            }
+            if (weight == 0.0) continue;
+            vec3 c = tracePath(path);
+            if (any(isnan(c)) || any(isinf(c))) continue;
+            sum += c * weight;
+            if (matches) {
+                light[l] += c / albedo;
+                lightSamples[l] += 1.0;
+            }
+        }
+    }
+    if (fr.denoise != 0u)
+        for (int l = 0; l < paths; l++) {
+            if (center[l].kind == KIND_NONE) continue;
+            bool direct = center[l].direct.x >= 0.0;
+            vec3 c = direct ? center[l].direct : light[l] / max(lightSamples[l], 1.0);
+            imageStore(noisyImage, ivec3(px, l), vec4(c, direct || lightSamples[l] > 0.0 ? 1.0 : 0.0));
+        }
+
+    vec3 avg = fr.accumulated > 0u ? imageLoad(accumImage, px).rgb : vec3(0);
+    avg = (avg * float(fr.accumulated) + sum) / float(fr.accumulated + fr.spp);
+    imageStore(accumImage, px, vec4(avg, 1));
+}

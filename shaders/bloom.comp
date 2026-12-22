@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+
+// Bloom: shrink the picture step by step, then blend the small, blurry versions
+// back up into the larger ones. The result ends up in level 0, at half size.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Push { int level, up; } pc;
+
+vec3 load(int level, ivec2 p) { // level -1 is the full picture
+    if (level < 0) return imageLoad(hdrImage, clamp(p, ivec2(0), imageSize(hdrImage) - 1)).rgb;
+    return imageLoad(bloomImage[level], clamp(p, ivec2(0), imageSize(bloomImage[level]) - 1)).rgb;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(px, imageSize(bloomImage[pc.level])))) return;
+
+    vec3 c = vec3(0);
+    if (pc.up == 0) {
+        const float W[4] = float[](0.125, 0.375, 0.375, 0.125);
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++) c += W[x] * W[y] * load(pc.level - 1, px * 2 + ivec2(x, y) - 1);
+    } else {
+        ivec2 near = px / 2, far = near + (px & 1) * 2 - 1;
+        c = 0.5625 * load(pc.level + 1, near) + 0.0625 * load(pc.level + 1, far)
+          + 0.1875 * (load(pc.level + 1, ivec2(near.x, far.y)) + load(pc.level + 1, ivec2(far.x, near.y)));
+        c = mix(load(pc.level, px), c, 0.65);
+    }
+    imageStore(bloomImage[pc.level], px, vec4(c, 1));
+}
